@@ -1,0 +1,3 @@
+# Scripturile shell și launcherul .app trebuie să rămână cu LF (altfel #!/bin/sh\r nu pornește pe macOS/Linux)
+*.sh text eol=lf
+scripts/macos-app/* text eol=lf
