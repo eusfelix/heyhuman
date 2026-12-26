@@ -1,0 +1,36 @@
+#!/bin/bash
+# HeyHuman.app — launcher. Dublu-click: pornește HeyHuman în fundal și deschide GUI-ul în browser;
+# la a doua pornire doar redeschide GUI-ul (binarul recunoaște instanța care rulează).
+#
+# Binarul adevărat NU rulează din .app: se copiază în ~/.heyhuman-local/bin (folderul de date) și rulează de acolo.
+# De aceea merg la fel: mutarea .app-ului în Applications, App Translocation (cale read-only aleatorie),
+# autostartul (launchd arată spre aceeași copie) și actualizarea automată (înlocuiește copia, nu .app-ul semnat).
+set -u
+RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+DATA="${HEYHUMAN_HOME:-$HOME/.heyhuman-local}"
+BIN="$DATA/bin/heyhuman-local"
+SRC="$RES/heyhuman-local"
+mkdir -p "$DATA/bin" "$DATA/logs"
+
+ver() { "$1" --version 2>/dev/null | head -n1 | tr -d 'v \r'; }
+# newer A B: A e strict mai nou decât B
+newer() { [ -n "$1" ] && [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }
+
+bundled="$(ver "$SRC")"
+current=""; [ -x "$BIN" ] && current="$(ver "$BIN")"
+
+if [ ! -x "$BIN" ] || [ -z "$current" ] || newer "$bundled" "$current"; then
+  cp "$SRC" "$BIN.new" && chmod 755 "$BIN.new"
+  command -v xattr >/dev/null 2>&1 && xattr -cr "$BIN.new" 2>/dev/null   # fără „quarantine” moștenit din descărcare
+  # versiune nouă peste una care rulează: oprește-o ca să pornească cea nouă (mv e atomic, procesul vechi își păstrează fișierul)
+  if [ -f "$DATA/heyhuman-local.pid" ] && [ -x "$BIN" ]; then
+    oldpid="$(cat "$DATA/heyhuman-local.pid" 2>/dev/null)"
+    [ -n "$oldpid" ] && kill -TERM "$oldpid" 2>/dev/null && sleep 1
+  fi
+  mv -f "$BIN.new" "$BIN"
+fi
+
+# pornește detașat (fără fereastră de terminal), cu log în folderul de date
+export HEYHUMAN_OPEN=1
+( nohup "$BIN" --open >> "$DATA/logs/app.log" 2>&1 & )
+exit 0
