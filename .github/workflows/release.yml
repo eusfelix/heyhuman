@@ -1,0 +1,325 @@
+# HeyHuman Local — release.
+# Trigger: tag `v*` — pus AUTOMAT de Forgejo (scripts/publish-github.sh, PUBLISH_TAG=1) la fiecare merge în `production`
+# când heyhuman-local/ s-a schimbat; poate fi pus și manual. Versiunea din tag e scrisă în package.json la build.
+# Produce: binare standalone (Node SEA) pentru Windows / macOS / Linux, bundle-ul .mjs, sume SHA-256,
+# release GitHub și imagine Docker multi-arch pe ghcr.io/<owner>/heyhuman-local.
+# NU publică nimic la `push` pe main — doar la tag.
+
+name: Release heyhuman-local
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+defaults:
+  run:
+    working-directory: heyhuman-local
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]   # macOS: job separat, neblocant (verify-macos)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm pkg set version="${GITHUB_REF_NAME#v}"
+      - run: npm test
+      - run: npm run build
+      - name: Smoke — bundle
+        run: node dist/heyhuman-local.mjs --version
+      - name: Smoke — install plan (dry-run)
+        run: node dist/heyhuman-local.mjs install --dry-run --token 123456:ABCDEFGHIJKLMNOP
+
+  binaries:
+    name: Binary (${{ matrix.target }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: windows-latest,   target: windows-x64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm pkg set version="${GITHUB_REF_NAME#v}"
+      - run: npm run build:sea
+      - name: Smoke — binary
+        shell: bash
+        run: |
+          f=$(ls dist/heyhuman-local-* | grep -v sha256 | head -1)
+          "$f" --version
+          "$f" install --dry-run --token 123456:ABCDEFGHIJKLMNOP | head -5
+
+      # Linux: .tar.gz (păstrează bitul de execuție, care se pierde la descărcarea din browser) + test install.sh pe binarul tocmai construit
+      - name: Linux — tar.gz + smoke install.sh
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          f=$(ls dist/heyhuman-local-linux-* | grep -v sha256 | grep -v tar.gz | head -1)
+          n=$(basename "$f")
+          mkdir -p dist/pk && cp "$f" dist/pk/heyhuman-local
+          tar -czf "dist/$n.tar.gz" -C dist/pk heyhuman-local && rm -rf dist/pk
+          # install.sh cu un „release” local: aceleași nume + SHA256SUMS.txt ca în release-ul real
+          mkdir -p /tmp/rel && cp "$f" /tmp/rel/ && (cd /tmp/rel && sha256sum "$n" > SHA256SUMS.txt)
+          (cd /tmp/rel && python3 -m http.server 8123 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          export HEYHUMAN_HOME=$(mktemp -d)
+          HEYHUMAN_RELEASE_BASE=http://127.0.0.1:8123 sh scripts/install.sh --no-start
+          "$HEYHUMAN_HOME/bin/heyhuman-local" --version
+          # tar.gz: executabil după dezarhivare
+          mkdir -p /tmp/untar && tar -xzf "dist/$n.tar.gz" -C /tmp/untar && /tmp/untar/heyhuman-local --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: |
+            heyhuman-local/dist/heyhuman-local-*
+          if-no-files-found: error
+
+  # macOS fără runner macOS: binarul oficial Node pentru macOS (nodejs.org, SHA-256 verificat) + blob SEA + semnătură ad-hoc cu rcodesign, tot pe Linux.
+  binaries-mac:
+    name: macOS ${{ matrix.arch }} (build pe Linux)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm pkg set version="${GITHUB_REF_NAME#v}"
+      - name: rcodesign (semnare ad-hoc pe Linux)
+        shell: bash
+        run: |
+          set -eu
+          V=0.29.0
+          mkdir -p "$HOME/rc" && cd "$HOME/rc"
+          if curl -fsSL -o rc.tgz "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$V/apple-codesign-$V-x86_64-unknown-linux-musl.tar.gz" && tar -xzf rc.tgz --strip-components=1 && ./rcodesign --version; then
+            echo "$HOME/rc" >> "$GITHUB_PATH"
+          else
+            echo "binarul precompilat nu s-a putut folosi — compilez din sursă (câteva minute)"
+            cargo install apple-codesign --locked --version "$V" --root "$HOME/rc-cargo"
+            echo "$HOME/rc-cargo/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build binar macOS ${{ matrix.arch }}
+        run: SEA_TARGET=macos-${{ matrix.arch }} node scripts/build-sea.mjs
+      - name: Verifică semnătura (Linux) și ambalează HeyHuman.app
+        shell: bash
+        run: |
+          set -eu
+          rcodesign print-signature-info dist/heyhuman-local-macos-${{ matrix.arch }} | head -20
+          bash scripts/package-macos-app.sh dist/heyhuman-local-macos-${{ matrix.arch }} ${{ matrix.arch }}
+          unzip -l dist/HeyHuman-macos-${{ matrix.arch }}.zip | grep -E "Contents/(MacOS/HeyHuman|Info.plist|_CodeSignature/CodeResources)"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-${{ matrix.arch }}
+          path: |
+            heyhuman-local/dist/heyhuman-local-macos-${{ matrix.arch }}
+            heyhuman-local/dist/HeyHuman-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # Verificare pe un Mac real de la GitHub — NU blochează publicarea (runnerele macOS sunt puține și pot aștepta mult).
+  verify-macos:
+    name: Verify on macOS (${{ matrix.os }}) — non-blocking
+    needs: binaries-mac
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest,   arch: arm64 }
+          - { os: macos-15-intel, arch: x64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm test
+      - uses: actions/download-artifact@v8
+        with: { path: dist, name: 'mac-${{ matrix.arch }}' }
+      - name: Smoke — binar + .app + install.sh
+        shell: bash
+        run: |
+          set -eu
+          chmod +x dist/heyhuman-local-macos-${{ matrix.arch }}
+          dist/heyhuman-local-macos-${{ matrix.arch }} --version
+          rm -rf /tmp/appt && mkdir -p /tmp/appt && ditto -x -k dist/HeyHuman-macos-${{ matrix.arch }}.zip /tmp/appt
+          codesign --verify --deep --strict /tmp/appt/HeyHuman.app
+          export HEYHUMAN_HOME=$(mktemp -d) NO_BROWSER=1 GUI_PORT=3939
+          /tmp/appt/HeyHuman.app/Contents/MacOS/HeyHuman
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:3939/ 2>/dev/null | grep -q "HeyHuman" && break; sleep 1; done
+          curl -fsS http://127.0.0.1:3939/ | grep -q "HeyHuman"
+          pid1=$(cat "$HEYHUMAN_HOME/heyhuman-local.pid")
+          "$HEYHUMAN_HOME/bin/heyhuman-local" --version
+          # a doua pornire: aceeași instanță, nu alta
+          /tmp/appt/HeyHuman.app/Contents/MacOS/HeyHuman
+          sleep 3
+          pid2=$(cat "$HEYHUMAN_HOME/heyhuman-local.pid")
+          [ "$pid1" = "$pid2" ]
+          kill "$pid1"
+          # install.sh pe runner (curl nu pune „quarantine”)
+          f=dist/heyhuman-local-macos-${{ matrix.arch }}
+          mkdir -p /tmp/rel && cp "$f" /tmp/rel/ && (cd /tmp/rel && shasum -a 256 "$(basename "$f")" > SHA256SUMS.txt)
+          (cd /tmp/rel && python3 -m http.server 8123 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          export HEYHUMAN_HOME=$(mktemp -d)
+          HEYHUMAN_RELEASE_BASE=http://127.0.0.1:8123 sh scripts/install.sh --no-start
+          "$HEYHUMAN_HOME/bin/heyhuman-local" --version
+
+  bundle:
+    name: Bundle (.mjs)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm pkg set version="${GITHUB_REF_NAME#v}"
+      - run: npm run build
+      - run: sh -n scripts/install.sh && cp scripts/install.sh scripts/install.ps1 dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle
+          path: |
+            heyhuman-local/dist/heyhuman-local.mjs
+            heyhuman-local/dist/install.sh
+            heyhuman-local/dist/install.ps1
+
+  release:
+    name: GitHub release
+    needs: [binaries, bundle]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      # Doar artefactele noastre, pe nume: `download-artifact` fără filtru trage și `*.dockerbuild`
+      # (nume cu `~`, scris în paralel de jobul docker) și pica cu „download failed after 5 retries”.
+      - uses: actions/download-artifact@v8
+        with: { path: out, pattern: 'bin-*', merge-multiple: true }
+      - uses: actions/download-artifact@v8
+        with: { path: out, name: bundle }
+      - name: Checksums + release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out && rm -f *.sha256
+          # SHA256SUMS.txt: formatul `<hash>  <nume>`, ca până acum (updaterul din versiunile publicate caută numele binarelor brute, rămase neschimbate)
+          sha256sum * > SHA256SUMS.txt
+          ls -la && cat SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          ## Instalare
+          - **macOS:** `curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh` — sau descarcă `HeyHuman-macos-arm64.zip` (Apple Silicon) / `HeyHuman-macos-x64.zip` (Intel), dezarhivează, mută în Applications; la prima pornire: clic dreapta → Open (aplicația nu e semnată cu cont Apple Developer).
+          - **Linux:** aceeași comandă `curl … | sh`, sau `heyhuman-local-linux-<x64|arm64>.tar.gz`.
+          - **Windows:** `irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex` — sau `heyhuman-local-windows-x64.exe` (SmartScreen: More info → Run anyway).
+          - **Docker:** `ghcr.io/${{ github.repository_owner }}/heyhuman-local`.
+          Verificare: `SHA256SUMS.txt`.
+          NOTES
+          gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" \
+            --title "HeyHuman Local ${{ github.ref_name }}" --notes-file notes.md --generate-notes \
+            $(ls | grep -v '^notes.md$')
+
+  # Pachetele macOS se atașează release-ului când sunt gata (de obicei în câteva minute), cu SHA256SUMS.txt actualizat.
+  # Cât lipsesc, install.sh/updaterul raportează curat „nu apare în SHA256SUMS.txt”, nu descarcă nimic stricat.
+  release-mac:
+    name: Attach macOS to release
+    needs: [release, binaries-mac]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.binaries-mac.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: mac, pattern: 'mac-*', merge-multiple: true }
+      - name: Upload + SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd mac && ls -la
+          gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" -p SHA256SUMS.txt -O old-sums.txt
+          sha256sum heyhuman-local-macos-* HeyHuman-macos-*.zip > mac-sums.txt
+          # păstrează liniile vechi (fără eventuale mac rămase dintr-o rulare anterioară), adaugă cele noi
+          grep -v -E ' \*?(heyhuman-local-macos-|HeyHuman-macos-)' old-sums.txt > SHA256SUMS.txt || true
+          cat mac-sums.txt >> SHA256SUMS.txt
+          sort -k2 -o SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${{ github.ref_name }}" --repo "${{ github.repository }}" --clobber \
+            heyhuman-local-macos-* HeyHuman-macos-*.zip SHA256SUMS.txt
+
+  docker:
+    name: Docker image (ghcr.io)
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v7
+      - name: Stamp version from tag
+        working-directory: heyhuman-local
+        run: npm pkg set version="${GITHUB_REF_NAME#v}"
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        run: |
+          echo "repo=ghcr.io/$(echo '${{ github.repository_owner }}' | tr A-Z a-z)/heyhuman-local" >> "$GITHUB_OUTPUT"
+          echo "ver=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: heyhuman-local
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.repo }}:${{ steps.meta.outputs.ver }}
+            ${{ steps.meta.outputs.repo }}:latest
